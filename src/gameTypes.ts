@@ -120,7 +120,6 @@ export type GameState = {
   phase: 'lobby' | 'playing' | 'finished' | 'exchange'
   players: Player[]
   pile: Card[]
-  activeHand: Card[]
   currentTurnId: string | null
   currentPlayerName: string | null
   turnStartedAt: number | null

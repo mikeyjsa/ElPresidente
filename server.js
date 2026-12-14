@@ -11,8 +11,7 @@ const MIN_PLAYERS = 3
 const MIN_HUMANS_WITH_COMPUTER = 2
 const COMPUTER_PLAYER_ID = 'computer-player'
 const COMPUTER_PLAYER_NAME = 'Computer Player'
-const COMPUTER_TURN_DELAY = 1200
-const SCORE_FILE = path.join(process.cwd(), 'data', 'scores.json')
+const SCORE_FILE = process.env.SCORE_FILE || path.join(process.cwd(), 'data', 'scores.json')
 const RECENT_WINNER_LIMIT = 12
 const CHAT_LIMIT = 40
 const ROOM_CODE_LENGTH = 5
@@ -117,7 +116,7 @@ function createRoomState(code) {
     passCount: 0,
     finishOrder: [],
     round: Number(score.round) || 0,
-    winners: score.winners || {},
+    winners: Object.assign(Object.create(null), score.winners),
     recentWinners: score.recentWinners || [],
     skipNotice: null,
     pileNotice: null,
@@ -148,30 +147,19 @@ function getRoom(rawCode) {
   return rooms.get(code)
 }
 
-function saveScores() {
-  fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true })
-  for (const room of rooms.values()) {
-    savedScores.rooms[room.code] = {
-      round: room.round,
-      winners: room.winners,
-      recentWinners: room.recentWinners,
-    }
-  }
-  fs.writeFileSync(
-    SCORE_FILE,
-    JSON.stringify(savedScores, null, 2),
-  )
-}
-
-function saveRoomScore(room = state) {
-  if (!room?.code) return
-  fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true })
+function saveRoomScore(room) {
   savedScores.rooms[room.code] = {
     round: room.round,
     winners: room.winners,
     recentWinners: room.recentWinners,
   }
-  fs.writeFileSync(SCORE_FILE, JSON.stringify(savedScores, null, 2))
+  try {
+    fs.mkdirSync(path.dirname(SCORE_FILE), { recursive: true })
+    fs.writeFileSync(`${SCORE_FILE}.tmp`, JSON.stringify(savedScores, null, 2))
+    fs.renameSync(`${SCORE_FILE}.tmp`, SCORE_FILE)
+  } catch (error) {
+    console.error('Could not save room scores:', error.message)
+  }
 }
 
 function lanAddress() {
@@ -199,13 +187,23 @@ function serveStatic(req, res) {
   }
 
   const url = new URL(req.url || '/', 'http://localhost')
-  const pathname = decodeURIComponent(url.pathname)
+  let pathname
+  try {
+    pathname = decodeURIComponent(url.pathname)
+  } catch {
+    res.writeHead(400).end()
+    return
+  }
   const normalizedPath = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '')
   const requestedPath = path.join(DIST_DIR, normalizedPath === '/' ? 'index.html' : normalizedPath)
   const indexPath = path.join(DIST_DIR, 'index.html')
-  const filePath = requestedPath.startsWith(DIST_DIR) && fs.existsSync(requestedPath) && fs.statSync(requestedPath).isFile()
+  const filePath = requestedPath.startsWith(DIST_DIR + path.sep) && fs.existsSync(requestedPath) && fs.statSync(requestedPath).isFile()
     ? requestedPath
-    : indexPath
+    : pathname === '/join' || pathname === '/join/' ? indexPath : null
+  if (!filePath || !fs.existsSync(filePath)) {
+    res.writeHead(404).end()
+    return
+  }
   const ext = path.extname(filePath)
 
   res.writeHead(200, { 'content-type': mimeTypes[ext] || 'application/octet-stream' })
@@ -279,7 +277,6 @@ function tableState() {
     pile: state.pile,
     currentTurnId: state.currentTurnId,
     currentPlayerName: currentPlayer?.name || null,
-    activeHand: currentPlayer ? sortHand(currentPlayer.hand) : [],
     turnStartedAt: state.turnStartedAt,
     turnSeconds: TURN_SECONDS,
     paused: Boolean(state.paused),
@@ -393,6 +390,14 @@ function removePendingRejoin(requestId) {
 }
 
 function removePendingRejoinForPlayer(playerId) {
+  for (const request of state.pendingRejoins) {
+    if (request.playerId === playerId) {
+      io.to(request.id).emit('rejoinDeclined', {
+        roomCode: state.code,
+        error: 'This rejoin request is no longer active. Try joining again.',
+      })
+    }
+  }
   state.pendingRejoins = state.pendingRejoins.filter((request) => request.playerId !== playerId && request.id !== playerId)
 }
 
@@ -576,8 +581,9 @@ function legalCardGroupsFor(player) {
     groups.set(card.rank, [...(groups.get(card.rank) || []), card])
   }
   const closer = sortHand(player.hand).find(isPileCloser)
-  if (closer && state.pile.length) return [[closer]]
-  return [...groups.values()].filter((cards) => !state.pile.length || cards.length >= requiredCount).map((cards) => cards.slice(0, requiredCount))
+  const plays = [...groups.values()].filter((cards) => cards.length >= requiredCount).map((cards) => cards.slice(0, requiredCount))
+  if (closer && !plays.some((cards) => cards.includes(closer))) plays.push([closer])
+  return plays
 }
 
 function isPileCloser(card) {
@@ -670,7 +676,7 @@ function playCards(player, cards) {
 
 function passPlayer(player, reason = 'passed') {
   state.passCount += 1
-  announceAlert('pass', player, `${player.name} has passed.`)
+  announceAlert('pass', player, `${player.name} ${reason === 'passed' ? 'has passed' : reason}.`)
   setPlayerActivity(player, 'passed')
   if (state.passCount >= Math.max(1, activePlayers().length - 1)) {
     const pileOwnerId = state.pileOwnerId
@@ -713,7 +719,7 @@ function endRound(reason = '') {
       ...state.recentWinners,
     ].slice(0, RECENT_WINNER_LIMIT)
   }
-  saveRoomScore()
+  saveRoomScore(state)
   state.phase = 'finished'
   state.currentTurnId = null
   state.turnStartedAt = null
@@ -730,6 +736,9 @@ function endRound(reason = '') {
 }
 
 function dealRound({ randomizeOrder = false, starter = 'fool' } = {}) {
+  for (const player of state.players) {
+    if (!player.connected) removePendingRejoinForPlayer(player.id)
+  }
   state.players = state.players.filter((player) => player.isComputer || player.connected)
   state.players.forEach((player) => {
     player.isSpectator = false
@@ -807,20 +816,23 @@ function emitPauseState() {
 }
 
 function scheduleComputerTurn() {
+  const player = state.phase === 'playing' && !state.paused
+    ? state.players.find((item) => item.id === state.currentTurnId && item.isComputer && !item.finishedAt)
+    : null
+  if (player && state.computerTurnTimer && state.computerTurnStartedAt === state.turnStartedAt) return
   if (state.computerTurnTimer) {
     clearTimeout(state.computerTurnTimer)
     state.computerTurnTimer = null
   }
-  if (state.phase !== 'playing' || state.paused) return
-  const player = state.players.find((item) => item.id === state.currentTurnId)
-  if (!player?.isComputer || player.finishedAt) return
+  if (!player) return
 
   const roomCode = state.code
+  state.computerTurnStartedAt = state.turnStartedAt
   state.computerTurnTimer = setTimeout(() => {
     state = getRoom(roomCode)
     state.computerTurnTimer = null
     takeComputerTurn(player.id)
-  }, COMPUTER_TURN_DELAY)
+  }, 2000 + Math.random() * 2000)
 }
 
 function takeComputerTurn(playerId) {
@@ -829,7 +841,11 @@ function takeComputerTurn(playerId) {
     return
   }
 
-  const [cards] = legalCardGroupsFor(player)
+  const groups = legalCardGroupsFor(player)
+  const pileRank = state.pile[0]?.rank
+  const matching = groups.find((cards) => cards[0].rank === pileRank && !cards.some(isPileCloser))
+  const higher = groups.find((cards) => cards[0].rank !== pileRank && !cards.some(isPileCloser))
+  const cards = higher && matching && Math.random() < 0.15 ? matching : higher || matching || groups[0]
   let skipNextPlay = false
   if (cards) {
     const result = playCards(player, cards)
@@ -879,7 +895,7 @@ io.on('connection', (socket) => {
   socket.emit('tableState', tableState())
 
   socket.on('watchRoom', (roomCode, reply) => {
-    attachSocketToRoom(socket, roomCode)
+    attachSocketToRoom(socket, roomCode || (socket.data.roomCode !== 'TABLE' ? socket.data.roomCode : ''))
     reply?.({ ok: true, roomCode: state.code })
     socket.emit('tableState', tableState())
   })
@@ -911,7 +927,7 @@ io.on('connection', (socket) => {
       state.log.push(`${existing.name} asked to rejoin room ${state.code}.`)
       reply?.({ ok: false, pending: true, error: 'Waiting for host approval.', roomCode: state.code })
     } else {
-      const joinsAsSpectator = state.phase === 'playing'
+      const joinsAsSpectator = state.phase === 'playing' || state.phase === 'exchange'
       state.players.push({
         id: socket.id,
         name,
@@ -933,7 +949,7 @@ io.on('connection', (socket) => {
 
   socket.on('startGame', (reply) => {
     setRoomFromSocket(socket)
-    if (state.phase === 'playing') {
+    if (state.phase !== 'lobby') {
       reply?.({ ok: false, error: 'A round is already in progress.' })
       return
     }
@@ -1012,7 +1028,6 @@ io.on('connection', (socket) => {
       return
     }
     const result = playCards(player, selected)
-    setPlayerActivity(player, 'selecting')
     reply?.({ ok: true })
     if (result.closesPile && !player.finishedAt) {
       state.currentTurnId = player.id
@@ -1060,7 +1075,7 @@ io.on('connection', (socket) => {
     state.readyNextRoundIds = state.readyNextRoundIds.filter((playerId) => readyPlayers.some((readyPlayer) => readyPlayer.id === playerId))
     state.log.push(`${player.name} is ready for the next round (${state.readyNextRoundIds.length}/${readyPlayers.length}).`)
     if (readyPlayers.length >= MIN_HUMANS_WITH_COMPUTER && state.readyNextRoundIds.length >= readyPlayers.length) {
-      saveRoomScore()
+      saveRoomScore(state)
       dealRound()
     }
     reply?.({ ok: true })
@@ -1203,14 +1218,24 @@ io.on('connection', (socket) => {
       reply?.({ ok: false, error: 'That rejoin request is gone.' })
       return
     }
-    const player = state.players.find((item) => item.id === request.playerId || item.name === request.playerName)
-    if (!player || player.isComputer) {
+    const player = state.players.find((item) => item.id === request.playerId)
+    const returningSocket = io.sockets.sockets.get(request.id)
+    if (!player || player.connected || returningSocket?.data.roomCode !== state.code) {
       removePendingRejoin(request.id)
+      returningSocket?.emit('rejoinDeclined', { roomCode: state.code, error: 'That seat is no longer available.' })
       reply?.({ ok: false, error: 'That player no longer has a seat.' })
       emitAll()
       return
     }
+    const oldId = player.id
     player.id = request.id
+    if (state.currentTurnId === oldId) state.currentTurnId = player.id
+    if (state.pileOwnerId === oldId) state.pileOwnerId = player.id
+    if (state.exchange?.presidentId === oldId) state.exchange.presidentId = player.id
+    if (state.exchange?.foolId === oldId) state.exchange.foolId = player.id
+    if (state.skipNotice?.playerId === oldId) state.skipNotice.playerId = player.id
+    if (state.pileNotice?.playerId === oldId) state.pileNotice.playerId = player.id
+    if (state.alertNotice?.playerId === oldId) state.alertNotice.playerId = player.id
     player.connected = true
     player.icon = request.icon
     player.color = request.color
@@ -1281,8 +1306,7 @@ setInterval(() => {
     if (Date.now() - state.turnStartedAt > TURN_SECONDS * 1000) {
       const player = state.players.find((item) => item.id === state.currentTurnId)
       if (player) {
-        const { closed } = passPlayer(player, 'timed out and passed')
-        if (!closed) nextTurn(player.id)
+        if (!state.pile.length || !passPlayer(player, 'timed out and passed').closed) nextTurn(player.id)
         emitAll()
       }
     }

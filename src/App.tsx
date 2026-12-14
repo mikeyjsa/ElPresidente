@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import QRCode from 'qrcode'
+import { Capacitor } from '@capacitor/core'
 import { io, Socket } from 'socket.io-client'
 import {
   Bot,
@@ -39,7 +40,7 @@ import type { Card, ChatMessage, GameState, Player, PlayerColor, PlayerIcon, Pla
 
 const productionServerUrl = 'https://elpresidente-production.up.railway.app'
 const configuredSocketUrl = import.meta.env.VITE_SOCKET_URL
-const isNativeAndroidShell = window.location.protocol === 'capacitor:'
+const isNativeAndroidShell = Capacitor.getPlatform() === 'android'
 const forceAndroidTv = import.meta.env.VITE_ANDROID_TV === 'true'
 const isLikelyAndroidTv =
   isNativeAndroidShell &&
@@ -90,7 +91,6 @@ const emptyState: GameState = {
   phase: 'lobby',
   players: [],
   pile: [],
-  activeHand: [],
   currentTurnId: null,
   currentPlayerName: null,
   turnStartedAt: null,
@@ -193,14 +193,18 @@ function roomCodeFromUrl() {
 function useSocketState(player = false, requestedRoomCode = '') {
   const [state, setState] = useState<GameState>(emptyState)
   const [connected, setConnected] = useState(() => socket.connected)
+  const confirmedRoom = useRef('')
 
   useEffect(() => {
-    const expectedRoomCode = requestedRoomCode.trim().toUpperCase()
+    const expectedRoomCode = requestedRoomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12)
     const eventName = player ? 'playerState' : 'tableState'
     const onState = (nextState: GameState) => {
-      if (!player && expectedRoomCode && nextState.roomCode !== expectedRoomCode) return
+      const room = expectedRoomCode || confirmedRoom.current
+      if (room && nextState.roomCode !== room) return
+      if (!player && !room && nextState.roomCode === 'TABLE') return
       setState(nextState)
       if (!player && nextState.roomCode) {
+        confirmedRoom.current = nextState.roomCode
         window.localStorage.setItem('el-presidente-room', nextState.roomCode)
         window.history.replaceState(null, '', `/?room=${nextState.roomCode}`)
       }
@@ -215,7 +219,7 @@ function useSocketState(player = false, requestedRoomCode = '') {
     }
     const onConnect = () => {
       setConnected(true)
-      if (!player || expectedRoomCode) socket.emit('watchRoom', expectedRoomCode, () => undefined)
+      if (!player || expectedRoomCode) socket.emit('watchRoom', expectedRoomCode || confirmedRoom.current)
     }
     const onDisconnect = () => setConnected(false)
 
@@ -223,7 +227,7 @@ function useSocketState(player = false, requestedRoomCode = '') {
     socket.on('pauseState', onPauseState)
     socket.on('connect', onConnect)
     socket.on('disconnect', onDisconnect)
-    if (!player || expectedRoomCode) socket.emit('watchRoom', expectedRoomCode, () => undefined)
+    if (socket.connected) onConnect()
 
     return () => {
       socket.off(eventName, onState)
@@ -257,7 +261,7 @@ function HostScreen() {
   const [isFullscreen, setIsFullscreen] = useState(() => Boolean(document.fullscreenElement))
   const seconds = useCountdown(state)
   const humanPlayers = state.players.filter((player) => !player.isComputer && !player.isSpectator && player.connected)
-  const canStart = humanPlayers.length >= minimumHumansWithComputer && state.phase !== 'playing' && state.phase !== 'exchange'
+  const canStart = connected && humanPlayers.length >= minimumHumansWithComputer && state.phase === 'lobby'
 
   useEffect(() => {
     QRCode.toDataURL(state.joinUrl, {
@@ -460,7 +464,7 @@ function PlayerScreen() {
   const [rulesOpen, setRulesOpen] = useState(false)
   const seconds = useCountdown(state)
   const hand = useMemo(() => state.hand || [], [state.hand])
-  const isTurn = state.currentTurnId === state.selfId
+  const isTurn = Boolean(state.selfId && state.currentTurnId === state.selfId)
   const selfPlayer = state.players.find((player) => player.id === state.selfId)
   const activeJoined = joined || Boolean(joinPending && state.selfId && state.selfName)
   const displayError = activeJoined && joinPending ? '' : error
@@ -532,14 +536,18 @@ function PlayerScreen() {
 
   const join = (event: React.FormEvent) => {
     event.preventDefault()
-    const nextRoomCode = roomCode.trim().toUpperCase()
+    const nextRoomCode = roomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12)
     if (!nextRoomCode) {
       setError('Enter the room code from the table.')
       return
     }
     setRequestedRoomCode(nextRoomCode)
     setJoinPending(false)
-    socket.emit('join', { name, icon, color, roomCode: nextRoomCode }, (reply: { ok: boolean; pending?: boolean; error?: string; roomCode?: string }) => {
+    socket.timeout(8000).emit('join', { name, icon, color, roomCode: nextRoomCode }, (timeout: Error | null, reply: { ok: boolean; pending?: boolean; error?: string; roomCode?: string }) => {
+      if (timeout) {
+        setError('The connection timed out. Try joining again.')
+        return
+      }
       if (reply.ok) {
         setJoined(true)
         setJoinPending(false)
@@ -583,19 +591,27 @@ function PlayerScreen() {
         window.history.replaceState(null, '', `/join?room=${payload.roomCode}`)
       }
     }
-    const onRejoinDeclined = () => {
+    const onRejoinDeclined = (payload?: { error?: string }) => {
       setJoined(false)
       setJoinPending(false)
-      setError('Host declined the rejoin request.')
+      setError(payload?.error || 'Host declined the rejoin request.')
+    }
+    const onDisconnect = () => {
+      setJoined(false)
+      setJoinPending(false)
+      setSelected([])
+      setError('Connection lost. Join again to request your seat.')
     }
 
     socket.on('lobbyReset', onLobbyReset)
     socket.on('rejoinApproved', onRejoinApproved)
     socket.on('rejoinDeclined', onRejoinDeclined)
+    socket.on('disconnect', onDisconnect)
     return () => {
       socket.off('lobbyReset', onLobbyReset)
       socket.off('rejoinApproved', onRejoinApproved)
       socket.off('rejoinDeclined', onRejoinDeclined)
+      socket.off('disconnect', onDisconnect)
     }
   }, [])
 
